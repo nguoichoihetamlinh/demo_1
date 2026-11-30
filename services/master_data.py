@@ -18,44 +18,29 @@ def get_stock():
 def validate_master_data():
     """Kiểm tra logic nghiệp vụ mà khóa ngoại không bắt được. Trả về DataFrame các vấn đề."""
     issues = []
-
-    # 1. Kiểm tra tồn tối thiểu của vật tư không hợp lệ (< 0)
-    bad_vt = query_df("SELECT ma_vat_tu, ten_vat_tu, ton_toi_thieu FROM vat_tu WHERE ton_toi_thieu < 0")
-    for _, r in bad_vt.iterrows():
-        issues.append({
-            "bang": "vat_tu",
-            "ma_ban_ghi": r["ma_vat_tu"],
-            "van_de": f"Tồn tối thiểu âm ({r['ton_toi_thieu']})"
-        })
-
-    # 2. Kiểm tra lô vật tư có số lượng còn lại âm hoặc vượt quá số lượng nhập ban đầu
-    bad_lo = query_df("""
-        SELECT ma_lo, ma_vat_tu, so_luong_nhap, so_luong_con
-        FROM lo_vat_tu
-        WHERE so_luong_con < 0 OR so_luong_con > so_luong_nhap
-    """)
-    for _, r in bad_lo.iterrows():
-        issues.append({
-            "bang": "lo_vat_tu",
-            "ma_ban_ghi": r["ma_lo"],
-            "van_de": f"Số lượng còn ({r['so_luong_con']}) không hợp lệ so với nhập ({r['so_luong_nhap']})"
-        })
-
-    # 3. Kiểm tra sản phẩm đang dùng nhưng chưa khai báo quy trình công nghệ (routing)
-    no_routing = query_df("""
-        SELECT sp.ma_san_pham, sp.ten_san_pham
-        FROM san_pham sp
-        LEFT JOIN quy_trinh_cong_nghe qt ON qt.ma_san_pham = sp.ma_san_pham
-        WHERE sp.trang_thai = 'đang dùng' AND qt.ma_san_pham IS NULL
-    """)
-    for _, r in no_routing.iterrows():
-        issues.append({
-            "bang": "san_pham",
-            "ma_ban_ghi": r["ma_san_pham"],
-            "van_de": f"Sản phẩm '{r['ten_san_pham']}' đang dùng nhưng chưa có quy trình công nghệ"
-        })
-
-    if not issues:
-        return pd.DataFrame(columns=["bang", "ma_ban_ghi", "van_de"])
-
-    return pd.DataFrame(issues)
+    n_tram = query_df("SELECT COUNT(*) n FROM tram")["n"][0]
+    # (1) Quy trình: đếm số công đoạn của mỗi sản phẩm, kể cả sản phẩm có 0 công đoạn
+    for r in query_df("""SELECT s.ma_san_pham, COUNT(q.thu_tu) n FROM san_pham s
+                         LEFT JOIN quy_trinh q ON q.ma_san_pham = s.ma_san_pham
+                         GROUP BY s.ma_san_pham""").itertuples():
+        if r.n == 0:
+            issues.append(("Quy trình", r.ma_san_pham, "Sản phẩm chưa có quy trình công nghệ"))
+        elif r.n != n_tram:
+            issues.append(("Quy trình", r.ma_san_pham,
+                           f"Quy trình có {r.n} công đoạn, dây chuyền có {n_tram} trạm"))
+    # (2) BOM: sản phẩm không có dòng định mức nào
+    for r in query_df("""SELECT s.ma_san_pham FROM san_pham s
+                         WHERE NOT EXISTS (SELECT 1 FROM bom b
+                                           WHERE b.ma_san_pham = s.ma_san_pham)""").itertuples():
+        issues.append(("BOM", r.ma_san_pham, "Sản phẩm chưa có định mức vật tư"))
+    # (3) Nhân lực: trạm không có ai mức thành thạo >= 2
+    for r in query_df("""SELECT t.ma_tram FROM tram t
+                         WHERE NOT EXISTS (SELECT 1 FROM ky_nang k WHERE k.ma_tram = t.ma_tram
+                                           AND k.muc_thanh_thao >= 2)""").itertuples():
+        issues.append(("Nhân lực", r.ma_tram, "Không có công nhân thành thạo (mức 2 trở lên)"))
+    # (4) Tồn kho: dùng lại get_stock thay vì viết lại truy vấn
+    for r in get_stock().itertuples():
+        if r.duoi_muc_toi_thieu:
+            issues.append(("Tồn kho", r.ma_vat_tu,
+                           f"Tồn {r.ton_hien_tai:g} dưới mức tối thiểu {r.ton_toi_thieu:g}"))
+    return pd.DataFrame(issues, columns=["nhom", "doi_tuong", "van_de"])
